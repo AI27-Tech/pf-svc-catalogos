@@ -18,8 +18,12 @@ const (
 	IDFrescuraPosicion = "frescura-posicion"
 )
 
-// ErrUmbralInvalido indica un umbral que no es un entero >= 1.
-var ErrUmbralInvalido = errors.New("parametros: umbral_segundos debe ser un entero >= 1")
+// maxUmbralSegundos es el máximo de la columna INTEGER (límite de tipo, no regla
+// de negocio): más allá Postgres respondería "integer out of range" como 500.
+const maxUmbralSegundos = 2147483647
+
+// ErrUmbralInvalido indica un umbral que no es un entero entre 1 y 2147483647.
+var ErrUmbralInvalido = errors.New("parametros: umbral_segundos debe ser un entero entre 1 y 2147483647")
 
 // Comandos es lo que el repositorio necesita del pool: leer y abrir
 // transacciones, porque fijar el umbral y publicar el evento se comprometen
@@ -56,10 +60,10 @@ func (r *Repositorio) Obtener(ctx context.Context) (catclient.UmbralFrescura, er
 }
 
 // Fijar reemplaza el umbral y emite catalogo.actualizado en la MISMA
-// transacción (P17). ErrUmbralInvalido si segundos < 1. El upsert cubre la
+// transacción (P17). ErrUmbralInvalido si segundos está fuera de 1..2147483647. El upsert cubre la
 // fila ausente por si alguien la borró a mano; la migración la siembra.
 func (r *Repositorio) Fijar(ctx context.Context, e catclient.UmbralFrescuraEntrada) (catclient.UmbralFrescura, error) {
-	if e.UmbralSegundos < 1 {
+	if e.UmbralSegundos < 1 || e.UmbralSegundos > maxUmbralSegundos {
 		return catclient.UmbralFrescura{}, ErrUmbralInvalido
 	}
 	var u catclient.UmbralFrescura

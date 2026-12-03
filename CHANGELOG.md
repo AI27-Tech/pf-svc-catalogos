@@ -8,7 +8,7 @@
 
 **Comportamiento:**
 - `GET` devuelve `UmbralFrescura` (`umbral_segundos`, `actualizado_en`). El valor inicial es 300 s, sembrado por la migración con `ON CONFLICT DO NOTHING`.
-- `PUT` exige `umbral_segundos` entero >= 1; 0, negativos, ausente, decimal, texto o JSON inválido dan 400 `validacion` sin cambiar nada. Guarda, emite `catalogo.actualizado` (`entidad` `parametro`, `entidad_id` `frescura-posicion`, versión creciente) en la misma tx (P17) y devuelve el valor nuevo. Sin máximo, como el contrato.
+- `PUT` exige `umbral_segundos` entero entre 1 y 2147483647; 0, negativos, mayor que 2147483647, ausente, decimal, texto o JSON inválido dan 400 `validacion` sin cambiar nada. El tope es el límite de la columna `INTEGER` (límite de tipo, no regla de negocio); sin él Postgres daba 500. Guarda, emite `catalogo.actualizado` (`entidad` `parametro`, `entidad_id` `frescura-posicion`, versión creciente) en la misma tx (P17) y devuelve el valor nuevo. El contrato no declara máximo; el tope de tipo es solo de implementación.
 - Sin guarda de rol en este servicio (la aplica el bff, como en vehículos).
 - **Sin versionado por vigencia (P8), a propósito:** es un parámetro global de valor único, el contrato no expone versión ni `a_fecha` y la posición se evalúa contra el umbral de ahora. La historia de cambios queda en los eventos de la outbox. Una fila única (PK booleana con CHECK).
 
@@ -17,7 +17,7 @@
 - `internal/parametros/umbral.go`: `Repositorio.Obtener` y `Fijar`, `ErrUmbralInvalido`.
 - `catalogos.go`: `ConsultasAPI.ObtenerUmbralFrescura`, `ComandosAPI.FijarUmbralFrescura` y las dos rutas. Misma semántica por HTTP y en proceso (I3).
 - `go.mod`/`go.sum`: `api-client-go` de `tracer.40` a `tracer.52`. `go build ./...` inmediato (§8): sin renombrados de enum.
-- Pruebas: `internal/parametros/umbral_test.go` (validación), `umbral_frescura_integration_test.go` (semilla 300, PUT, 400s, evento y versión, fachada, migración reaplicada sin pisar el valor) y `migrations/grants_integration_test.go` (lee y reemplaza sí; DELETE no).
+- Pruebas: `internal/parametros/umbral_test.go` (validación), `umbral_frescura_integration_test.go` (semilla 300, PUT, 400s incluido 2147483648 sin cambiar el valor, dos PUT concurrentes con versiones consecutivas, evento y versión, fachada, migración reaplicada sin pisar el valor) y `migrations/grants_integration_test.go` (lee y reemplaza sí; DELETE no).
 
 **Pendiente en otros repos:** `pf-svc-core` sube el pin de `api-client-go` y adapta `bff` -> `catalogos` en proceso (`internal/adapters/bff_catalogos.go`) con los dos métodos nuevos.
 

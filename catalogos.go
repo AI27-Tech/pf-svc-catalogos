@@ -1203,7 +1203,7 @@ func (c *consultas) ObtenerUmbralFrescura(ctx context.Context) (*catclient.Umbra
 func (c *comandos) FijarUmbralFrescura(ctx context.Context, e catclient.UmbralFrescuraEntrada) (*catclient.UmbralFrescura, error) {
 	u, err := c.m.parametros.Fijar(ctx, e)
 	if errors.Is(err, parametros.ErrUmbralInvalido) {
-		return nil, platformerrors.NewValidacion("umbral_segundos debe ser un entero mayor o igual a 1")
+		return nil, platformerrors.NewValidacion("umbral_segundos debe ser un entero entre 1 y 2147483647")
 	}
 	if err != nil {
 		return nil, err

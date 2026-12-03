@@ -3,9 +3,11 @@ package catalogos_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,7 +74,7 @@ func TestUmbralFrescura(t *testing.T) {
 	}
 
 	// Inválidos: 400 y nada cambia (ni valor ni eventos). 1 es el mínimo válido.
-	for _, c := range []string{`{"umbral_segundos":0}`, `{"umbral_segundos":-5}`, `{}`, `{"umbral_segundos":1.5}`, `{"umbral_segundos":"10"}`, `no json`} {
+	for _, c := range []string{`{"umbral_segundos":0}`, `{"umbral_segundos":-5}`, `{}`, `{"umbral_segundos":1.5}`, `{"umbral_segundos":2147483648}`, `{"umbral_segundos":"10"}`, `no json`} {
 		if status, cuerpo := pedir(t, mux, http.MethodPut, rutaUmbral, c); status != http.StatusBadRequest {
 			t.Errorf("PUT %s: %d %s; quiere 400", c, status, cuerpo)
 		}
@@ -80,8 +82,48 @@ func TestUmbralFrescura(t *testing.T) {
 	if n, _ := eventos(); n != 1 {
 		t.Fatalf("los PUT inválidos no emiten evento; hay %d", n)
 	}
+	if _, cuerpo := pedir(t, mux, http.MethodGet, rutaUmbral, ""); decodificarUmbral(t, cuerpo).UmbralSegundos != 600 {
+		t.Fatalf("tras PUT inválidos el valor cambió: %s; quiere 600", cuerpo)
+	}
 	if status, _ := pedir(t, mux, http.MethodPut, rutaUmbral, `{"umbral_segundos":1}`); status != http.StatusOK {
 		t.Fatalf("PUT 1: %d; quiere 200 (mínimo válido)", status)
+	}
+
+	// Dos PUT concurrentes se serializan: versiones consecutivas, sin huecos ni repetidas.
+	_, vAntes := eventos()
+	var wg sync.WaitGroup
+	for _, n := range []int{700, 800} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if status, cuerpo := pedir(t, mux, http.MethodPut, rutaUmbral, fmt.Sprintf(`{"umbral_segundos":%d}`, n)); status != http.StatusOK {
+				t.Errorf("PUT concurrente %d: %d %s", n, status, cuerpo)
+			}
+		}()
+	}
+	wg.Wait()
+	rows, err := admin.Query(ctx, `
+		SELECT version FROM catalogos.outbox
+		 WHERE tipo = 'catalogo.actualizado' AND payload->>'entidad' = 'parametro'
+		   AND payload->>'entidad_id' = 'frescura-posicion' AND version > $1 ORDER BY version`, vAntes)
+	if err != nil {
+		t.Fatalf("leer versiones: %v", err)
+	}
+	var vs []int
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			t.Fatalf("scan versión: %v", err)
+		}
+		vs = append(vs, v)
+	}
+	rows.Close()
+	if len(vs) != 2 || vs[0] != vAntes+1 || vs[1] != vAntes+2 {
+		t.Fatalf("versiones concurrentes %v; quiere [%d %d]", vs, vAntes+1, vAntes+2)
+	}
+	// Restaura 1 para que la fachada y la idempotencia sigan viendo el valor esperado.
+	if status, _ := pedir(t, mux, http.MethodPut, rutaUmbral, `{"umbral_segundos":1}`); status != http.StatusOK {
+		t.Fatalf("restaurar a 1: %d", status)
 	}
 
 	// Fachada en proceso: misma semántica (I3).
