@@ -31,6 +31,7 @@ import (
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/clientes"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/custodios"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/gps"
+	"github.com/AI27-Tech/pf-svc-catalogos/internal/parametros"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/sla"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/tipos"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/vehiculos"
@@ -87,14 +88,15 @@ type Module struct {
 	pools Pools
 	deps  Deps
 	// Casos de uso por sub-módulo. Se van agregando conforme se implementan.
-	vehiculos *vehiculos.Repositorio
-	custodios *custodios.Repositorio
-	tipos     *tipos.Repositorio
-	contratos *clientes.RepositorioContrato
-	clientes  *clientes.RepositorioCliente
-	sla       *sla.Repositorio
-	gps       *gps.Repositorio
-	relay     worker.Worker // nil sin BusPublisher
+	vehiculos  *vehiculos.Repositorio
+	custodios  *custodios.Repositorio
+	tipos      *tipos.Repositorio
+	contratos  *clientes.RepositorioContrato
+	clientes   *clientes.RepositorioCliente
+	sla        *sla.Repositorio
+	gps        *gps.Repositorio
+	parametros *parametros.Repositorio
+	relay      worker.Worker // nil sin BusPublisher
 }
 
 // New construye el módulo con sus pools y puertos ya resueltos. No lee entorno
@@ -105,16 +107,17 @@ func New(p Pools, d Deps) (*Module, error) {
 		relay = outbox.NewRelay("outbox-relay:catalogos", p.Catalogos, d.BusPublisher, outbox.RelayOpciones{})
 	}
 	return &Module{
-		relay:     relay,
-		pools:     p,
-		deps:      d,
-		vehiculos: vehiculos.NewRepositorio(p.Catalogos),
-		custodios: custodios.NewRepositorio(p.Catalogos),
-		tipos:     tipos.NewRepositorio(p.Catalogos),
-		contratos: clientes.NewRepositorioContrato(p.Catalogos),
-		clientes:  clientes.NewRepositorioCliente(p.Catalogos),
-		sla:       sla.NewRepositorio(p.Catalogos),
-		gps:       gps.NewRepositorio(p.Catalogos),
+		relay:      relay,
+		pools:      p,
+		deps:       d,
+		vehiculos:  vehiculos.NewRepositorio(p.Catalogos),
+		custodios:  custodios.NewRepositorio(p.Catalogos),
+		tipos:      tipos.NewRepositorio(p.Catalogos),
+		contratos:  clientes.NewRepositorioContrato(p.Catalogos),
+		clientes:   clientes.NewRepositorioCliente(p.Catalogos),
+		sla:        sla.NewRepositorio(p.Catalogos),
+		gps:        gps.NewRepositorio(p.Catalogos),
+		parametros: parametros.NewRepositorio(p.Catalogos),
 	}, nil
 }
 
@@ -654,6 +657,32 @@ func (m *Module) Routes(mux *http.ServeMux) {
 		}
 		escribirJSON(w, http.StatusOK, s)
 	})
+
+	// GET /api/v1/parametros/frescura-posicion — umbral vigente (DEC-159 #16.12).
+	mux.HandleFunc("GET /api/v1/parametros/frescura-posicion", func(w http.ResponseWriter, r *http.Request) {
+		u, err := q.ObtenerUmbralFrescura(r.Context())
+		if err != nil {
+			escribirError(w, err)
+			return
+		}
+		escribirJSON(w, http.StatusOK, u)
+	})
+
+	// PUT /api/v1/parametros/frescura-posicion — reemplaza el umbral. La guarda
+	// de rol (administrador, coordinador) la aplica el bff, no este servicio.
+	mux.HandleFunc("PUT /api/v1/parametros/frescura-posicion", func(w http.ResponseWriter, r *http.Request) {
+		var entrada catclient.UmbralFrescuraEntrada
+		if err := json.NewDecoder(r.Body).Decode(&entrada); err != nil {
+			escribirError(w, platformerrors.NewValidacion("cuerpo inválido"))
+			return
+		}
+		u, err := cmd.FijarUmbralFrescura(r.Context(), entrada)
+		if err != nil {
+			escribirError(w, err)
+			return
+		}
+		escribirJSON(w, http.StatusOK, u)
+	})
 }
 
 // parsearIDs convierte la lista separada por coma del query param `ids` a UUIDs.
@@ -807,6 +836,9 @@ type ConsultasAPI interface {
 	// cursor (selector de la ficha técnica, E8-T12 / DEC-104 #5); cursor nil
 	// arranca desde el principio. Un cursor que no es id es error de validación.
 	ListarGps(ctx context.Context, cursor *catclient.Cursor) (*catclient.PaginaGps, error)
+	// ObtenerUmbralFrescura devuelve el umbral de frescura de la posición GPS
+	// (obtenerUmbralFrescura, DEC-159 #16.12): 300 s si nadie lo ha fijado.
+	ObtenerUmbralFrescura(ctx context.Context) (*catclient.UmbralFrescura, error)
 }
 
 // ComandosAPI es la superficie de ESCRITURA administrativa de catalogos (E5,
@@ -859,6 +891,11 @@ type ComandosAPI interface {
 	// Desactivar es estado inactivo. No bloquea reactivar: la terminalidad de la
 	// organización la aplica el bff (DEC-139 #4).
 	ActualizarCliente(ctx context.Context, id catclient.Id, c catclient.ClienteCambios) (*catclient.Cliente, error)
+	// FijarUmbralFrescura reemplaza el umbral de frescura (fijarUmbralFrescura,
+	// DEC-159 #16.12) y emite catalogo.actualizado (entidad `parametro`,
+	// entidad_id `frescura-posicion`) en la misma tx. umbral_segundos < 1 es
+	// Validacion (400). La guarda de rol es del bff.
+	FijarUmbralFrescura(ctx context.Context, e catclient.UmbralFrescuraEntrada) (*catclient.UmbralFrescura, error)
 }
 
 // Comandos expone la superficie de escritura administrativa.
@@ -1153,4 +1190,23 @@ func (c *comandos) ActualizarCliente(ctx context.Context, id catclient.Id, cambi
 		return nil, err
 	}
 	return &cl, nil
+}
+
+func (c *consultas) ObtenerUmbralFrescura(ctx context.Context) (*catclient.UmbralFrescura, error) {
+	u, err := c.m.parametros.Obtener(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (c *comandos) FijarUmbralFrescura(ctx context.Context, e catclient.UmbralFrescuraEntrada) (*catclient.UmbralFrescura, error) {
+	u, err := c.m.parametros.Fijar(ctx, e)
+	if errors.Is(err, parametros.ErrUmbralInvalido) {
+		return nil, platformerrors.NewValidacion("umbral_segundos debe ser un entero entre 1 y 2147483647")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
 }
