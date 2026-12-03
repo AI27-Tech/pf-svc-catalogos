@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## 2026:12:03 16:21 — Umbral de frescura de la posición GPS (tracer.52, DEC-159 #16.12)
+
+**Para quién:** el `bff`, que lee el umbral para marcar una posición `stale` y lo fija desde el panel (guarda de rol del bff: `administrador` y `coordinador`), y `pf-svc-core`, que debe subir su pin y adaptar el puerto en proceso. Para quien mantiene el servicio: una migración aditiva, dos rutas y dos métodos de fachada.
+
+**Resumen:** implementa `obtenerUmbralFrescura` (`GET /api/v1/parametros/frescura-posicion`) y `fijarUmbralFrescura` (`PUT`) de `catalogos.yaml` `v0.1.0-tracer.52`.
+
+**Comportamiento:**
+- `GET` devuelve `UmbralFrescura` (`umbral_segundos`, `actualizado_en`). El valor inicial es 300 s, sembrado por la migración con `ON CONFLICT DO NOTHING`.
+- `PUT` exige `umbral_segundos` entero >= 1; 0, negativos, ausente, decimal, texto o JSON inválido dan 400 `validacion` sin cambiar nada. Guarda, emite `catalogo.actualizado` (`entidad` `parametro`, `entidad_id` `frescura-posicion`, versión creciente) en la misma tx (P17) y devuelve el valor nuevo. Sin máximo, como el contrato.
+- Sin guarda de rol en este servicio (la aplica el bff, como en vehículos).
+- **Sin versionado por vigencia (P8), a propósito:** es un parámetro global de valor único, el contrato no expone versión ni `a_fecha` y la posición se evalúa contra el umbral de ahora. La historia de cambios queda en los eventos de la outbox. Una fila única (PK booleana con CHECK).
+
+**Cambios:**
+- `migrations/catalogos/0013_umbral_frescura.sql` (tabla `catalogos.umbral_frescura` y semilla) y `0014_umbral_frescura_grants.sql` (SELECT, INSERT, UPDATE a `svc_catalogos`; sin DELETE). Idempotentes.
+- `internal/parametros/umbral.go`: `Repositorio.Obtener` y `Fijar`, `ErrUmbralInvalido`.
+- `catalogos.go`: `ConsultasAPI.ObtenerUmbralFrescura`, `ComandosAPI.FijarUmbralFrescura` y las dos rutas. Misma semántica por HTTP y en proceso (I3).
+- `go.mod`/`go.sum`: `api-client-go` de `tracer.40` a `tracer.52`. `go build ./...` inmediato (§8): sin renombrados de enum.
+- Pruebas: `internal/parametros/umbral_test.go` (validación), `umbral_frescura_integration_test.go` (semilla 300, PUT, 400s, evento y versión, fachada, migración reaplicada sin pisar el valor) y `migrations/grants_integration_test.go` (lee y reemplaza sí; DELETE no).
+
+**Pendiente en otros repos:** `pf-svc-core` sube el pin de `api-client-go` y adapta `bff` -> `catalogos` en proceso (`internal/adapters/bff_catalogos.go`) con los dos métodos nuevos.
+
+**Verificado:** `gofmt -l .` vacío, `go vet ./...`, `go build ./...`, `go build ./cmd/api` y `arch-test@v0.1.1` (también `@v0.1.12`) limpios; la CI no necesita subir de versión. `go test -count=1 -p 1 ./...` en verde contra un Postgres efímero propio (`CATALOGOS_TEST_DB`), sin pruebas saltadas.
+
+**Archivos modificados:**
+- `migrations/catalogos/0013_umbral_frescura.sql`, `migrations/catalogos/0014_umbral_frescura_grants.sql`, `internal/parametros/umbral.go`, `internal/parametros/doc.go`, `internal/parametros/umbral_test.go`, `catalogos.go`, `umbral_frescura_integration_test.go`, `migrations/grants_integration_test.go`, `go.mod`, `go.sum`
+- `CHANGELOG.md`
+
 ## 2026:11:10 13:42 — Alta y edición de la organización cliente (tracer.40, E8-T19)
 
 **Para quién:** el `bff`, que orquesta el alta de una organización en `catalogos` y en `identidad` con el mismo id (DEC-144 #2), y `pf-svc-core`, que cablea la fachada en proceso. Hasta hoy `catalogos.cliente` solo se llenaba por SQL y no guardaba contacto. Para quien mantiene el servicio: una migración aditiva, dos rutas nuevas y el pin de contratos en `tracer.40`.

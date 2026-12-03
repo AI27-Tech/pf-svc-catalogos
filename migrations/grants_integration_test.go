@@ -128,6 +128,12 @@ func TestGrants(t *testing.T) {
 	// GPS (0009/0010, DEC-104 #5): solo lectura en V1.
 	mustExec(t, ctx, pool, `SELECT 1 FROM catalogos.gps`, "svc_catalogos debe poder leer el catálogo de GPS")
 
+	// Umbral de frescura (0013/0014): fila única, se lee y se reemplaza en sitio.
+	mustExec(t, ctx, pool, `SELECT umbral_segundos FROM catalogos.umbral_frescura`,
+		"svc_catalogos debe poder leer el umbral de frescura")
+	mustExec(t, ctx, pool, `UPDATE catalogos.umbral_frescura SET umbral_segundos = 600, version = version + 1, actualizado_en = now()`,
+		"svc_catalogos debe poder reemplazar el umbral de frescura")
+
 	// Publicar catalogo.actualizado con el publicador real, en una tx.
 	inTx(t, ctx, pool, "svc_catalogos debe poder publicar en su outbox", func(tx pgx.Tx) error {
 		return outbox.NewPublisher().Publish(ctx, tx, outbox.Event{
@@ -169,6 +175,8 @@ func TestGrants(t *testing.T) {
 			"no se borra en firme un valor de catálogo (P8)"},
 		{`UPDATE catalogos.valor_catalogo SET etiqueta = 'otra'`, "permission denied for table valor_catalogo",
 			"no se reescribe una versión de valor: solo se cierra su vigencia (P8)"},
+		{`DELETE FROM catalogos.umbral_frescura`, "permission denied for table umbral_frescura",
+			"el umbral de frescura no se borra"},
 		{`DELETE FROM catalogos.outbox`, "permission denied for table outbox", "no se borra el outbox"},
 		{`INSERT INTO catalogos.gps (id, identificador) VALUES (gen_random_uuid(), 'x')`, "permission denied for table gps",
 			"el catálogo de GPS es de solo lectura en V1"},
