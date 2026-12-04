@@ -294,7 +294,7 @@ func mustDeny(t *testing.T, ctx context.Context, pool *pgxpool.Pool, sql, wantEr
 }
 
 // TestMigracionesReaplicables: aplicar el módulo completo dos veces con
-// migrate.Aplicar (como lo hace core en cada arranque) no falla, no duplica ni
+// migrate.Aplicar (v0.1.9 aquí; core, con v0.1.13, lo hace en cada arranque) no falla, no duplica ni
 // pierde datos, y deja los grants de TODAS las tablas, incluida enlace_motive:
 // 0002 revoca todo y los archivos de grants posteriores lo vuelven a otorgar.
 func TestMigracionesReaplicables(t *testing.T) {
@@ -314,8 +314,11 @@ func TestMigracionesReaplicables(t *testing.T) {
 	}}
 	aplicar := func() {
 		t.Helper()
-		// Todo el módulo en UNA transacción, como lo aplica platform-go v0.1.13:
-		// 0002 revoca y los grants posteriores otorgan en la misma tx.
+		// Abrimos la tx a mano y la pasamos como Ejecutor: esto NO ejercita la
+		// transacción única, el advisory lock ni el lock_timeout de migrate.Aplicar
+		// de platform-go v0.1.13 (este repo fija v0.1.9). Solo prueba que 0002 +
+		// los grants posteriores son reaplicables dentro de una tx. En producción
+		// manda el pin de core (v0.1.13).
 		err := pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
 			return migrate.Aplicar(ctx, modulo, func(string) (migrate.Ejecutor, error) { return tx, nil })
 		})

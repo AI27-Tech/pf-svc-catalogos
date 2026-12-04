@@ -14,6 +14,7 @@ import (
 	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
 	catalogos "github.com/AI27-Tech/pf-svc-catalogos"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/dbtest"
+	"github.com/AI27-Tech/pf-svc-catalogos/internal/enlaces"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -704,5 +705,118 @@ func TestEnlaceMotiveListar(t *testing.T) {
 	if status, cuerpo := pedir(t, mux, http.MethodGet, "/api/v1/enlaces-motive?cursor=ffffffff-ffff-ffff-ffff-ffffffffffff", ""); status != http.StatusOK ||
 		!contiene(cuerpo, `"items":[]`) || !contiene(cuerpo, `"cursor_siguiente":null`) {
 		t.Errorf("página vacía: %d %q", status, cuerpo)
+	}
+}
+
+// TestEnlaceMotiveCursorNoCanonico: un cursor `urn:uuid:…` (que uuid.Parse acepta
+// y el `::uuid` de Postgres no) es 400, no 500.
+func TestEnlaceMotiveCursorNoCanonico(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	m := moduloConCatalogos(t, ctx)
+	mux := http.NewServeMux()
+	m.Routes(mux)
+	const u = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+	for _, c := range []string{"urn:uuid:" + u, "{" + u + "}"} {
+		if status, cuerpo := pedir(t, mux, http.MethodGet, "/api/v1/enlaces-motive?cursor="+c, ""); status != http.StatusBadRequest {
+			t.Errorf("cursor %q: %d %s; quiere 400", c, status, cuerpo)
+		}
+	}
+	if status, cuerpo := pedir(t, mux, http.MethodGet, "/api/v1/enlaces-motive?cursor="+u, ""); status != http.StatusOK {
+		t.Errorf("cursor canónico: %d %s; quiere 200", status, cuerpo)
+	}
+}
+
+// TestEnlaceMotiveCambiarQuitarContraBaja: Cambiar o Quitar contra la baja del
+// mismo vehículo a la vez terminan consistentes: nunca un vehículo inactivo con
+// enlace vigente, y cada vigencia se cierra una sola vez (un evento de cierre).
+func TestEnlaceMotiveCambiarQuitarContraBaja(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	m := moduloConCatalogos(t, ctx)
+	admin, closeAdmin := dbtest.AdminConn(t, ctx)
+	defer closeAdmin()
+	inactiva := catclient.VehiculoCambiosEstadoInactiva
+	for i := 0; i < 10; i++ {
+		for _, op := range []string{"cambiar", "quitar"} {
+			v := nuevoVehiculo(t, ctx, m, fmt.Sprint(op, i))
+			if _, err := m.Comandos().CrearEnlaceMotive(ctx, v, catclient.EnlaceMotiveEntrada{VehicleId: fmt.Sprint("M-", op, i)}); err != nil {
+				t.Fatalf("crear: %v", err)
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				if op == "cambiar" {
+					_, _ = m.Comandos().CambiarEnlaceMotive(ctx, v, catclient.EnlaceMotiveEntrada{VehicleId: fmt.Sprint("M2-", op, i)})
+				} else {
+					_ = m.Comandos().QuitarEnlaceMotive(ctx, v)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = m.Comandos().ActualizarVehiculo(ctx, v, catclient.VehiculoCambios{Estado: &inactiva})
+			}()
+			wg.Wait()
+			var huerfanos, abiertas int
+			if err := admin.QueryRow(ctx, `
+				SELECT count(*) FROM catalogos.enlace_motive e
+				  JOIN catalogos.vehiculo ve ON ve.id = e.vehiculo_id AND ve.vigente_hasta IS NULL
+				 WHERE e.vehiculo_id = $1 AND e.vigente_hasta IS NULL AND ve.estado = 'inactiva'`, v).Scan(&huerfanos); err != nil || huerfanos != 0 {
+				t.Fatalf("%s ronda %d: %d enlaces vigentes de un vehículo inactivo (%v)", op, i, huerfanos, err)
+			}
+			if err := admin.QueryRow(ctx, `SELECT count(*) FROM catalogos.enlace_motive WHERE vehiculo_id = $1 AND vigente_hasta IS NULL`, v).Scan(&abiertas); err != nil || abiertas > 1 {
+				t.Fatalf("%s ronda %d: %d vigencias abiertas (%v)", op, i, abiertas, err)
+			}
+			var repetidos int
+			if err := admin.QueryRow(ctx, `
+				SELECT count(*) FROM (SELECT payload->>'enlace_id' FROM catalogos.outbox
+				 WHERE tipo = 'enlace_motive.cambiado' AND payload->>'vehiculo_id' = $1 AND payload ? 'vigente_hasta'
+				 GROUP BY 1 HAVING count(*) > 1) x`, v.String()).Scan(&repetidos); err != nil || repetidos != 0 {
+				t.Fatalf("%s ronda %d: %d vigencias con más de un cierre (%v)", op, i, repetidos, err)
+			}
+		}
+	}
+}
+
+// TestEnlaceMotiveCierrePosteriorALaRepublicacion: el cierre posterior a una
+// republicación lleva cambiado_en MAYOR que el del aviso `republicacion` (que es
+// el vigente_desde original). Así, aunque una republicación concurrente con el
+// cierre quede en la outbox DESPUÉS del cierre, el consumidor la descarta por
+// (enlace_id, cambiado_en más reciente), como manda el contrato.
+func TestEnlaceMotiveCierrePosteriorALaRepublicacion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	m := moduloConCatalogos(t, ctx)
+	admin, closeAdmin := dbtest.AdminConn(t, ctx)
+	defer closeAdmin()
+	v := nuevoVehiculo(t, ctx, m, "R")
+	if _, err := m.Comandos().CrearEnlaceMotive(ctx, v, catclient.EnlaceMotiveEntrada{VehicleId: "M-R"}); err != nil {
+		t.Fatalf("crear: %v", err)
+	}
+	repo := enlaces.NewRepositorio(poolDePrueba(t, ctx))
+	if n, err := repo.Republicar(ctx); err != nil || n != 1 {
+		t.Fatalf("republicar: %d %v; quiere 1", n, err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := m.Comandos().QuitarEnlaceMotive(ctx, v); err != nil {
+		t.Fatalf("quitar: %v", err)
+	}
+	var republicacion, cierre *evEnlace
+	evs := eventosEnlace(t, ctx, admin)
+	for i := range evs {
+		switch evs[i].Msg.Causa {
+		case "republicacion":
+			republicacion = &evs[i]
+		case "quitado":
+			cierre = &evs[i]
+		}
+	}
+	if republicacion == nil || cierre == nil {
+		t.Fatalf("faltan eventos: %d en total", len(evs))
+	}
+	if !cierre.Msg.CambiadoEn.AsTime().After(republicacion.Msg.CambiadoEn.AsTime()) {
+		t.Fatalf("cierre cambiado_en %v no es posterior al de la republicación %v",
+			cierre.Msg.CambiadoEn.AsTime(), republicacion.Msg.CambiadoEn.AsTime())
 	}
 }

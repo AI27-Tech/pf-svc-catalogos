@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -35,6 +36,11 @@ const (
 	// Nombres de los índices únicos parciales de 0015 (para traducir 23505).
 	idxPorVehiculo = "un_enlace_motive_vigente_por_vehiculo"
 	idxPorVehicle  = "un_enlace_motive_vigente_por_vehicle_id"
+
+	// intentosBloqueo acota los reintentos de bloquearVehiculo; intentosTx, los de
+	// una transacción que Postgres aborta por interbloqueo.
+	intentosBloqueo = 3
+	intentosTx      = 3
 
 	columnas = `enlace_id, fuente, vehicle_id, vehiculo_id, vigente_desde, vigente_hasta, causa_cierre`
 )
@@ -92,6 +98,11 @@ func ValidarVehicleID(s string) error {
 	return nil
 }
 
+// shortcut: vigente_desde y vigente_hasta salen del reloj de la aplicación
+// (time.Now() del llamador), no de now() de la base; réplicas con relojes
+// desfasados pueden traslapar unos milisegundos una vigencia nueva con el cierre
+// previo. El consumidor resuelve por vigente_desde más reciente. Subir a now()
+// de la base si se observa.
 // ahoraMicro trunca a microsegundos, la precisión de timestamptz: lo que se
 // guarda y lo que viaja en el evento deben ser el mismo instante.
 func ahoraMicro(t time.Time) time.Time { return t.UTC().Truncate(time.Microsecond) }
@@ -169,10 +180,11 @@ func escanearFilas(rows pgx.Rows) ([]catclient.EnlaceMotive, error) {
 // bloquearVehiculo toma la fila vigente del vehículo (FOR UPDATE) y devuelve su
 // estado. Serializa las operaciones del enlace con la baja del vehículo, que
 // bloquea la misma fila. Si una escritura concurrente reemplazó la versión
-// mientras esperábamos, el primer SELECT no ve la fila nueva (snapshot de la
-// sentencia); el segundo intento sí.
+// mientras esperábamos, el SELECT no ve la fila nueva (snapshot de la
+// sentencia); el siguiente intento sí. Cada espera puede topar con otra versión
+// nueva, así que se reintenta de forma acotada antes de dar 404.
 func bloquearVehiculo(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, error) {
-	for range 2 {
+	for range intentosBloqueo {
 		var estado string
 		err := tx.QueryRow(ctx, `
 			SELECT estado FROM catalogos.vehiculo
@@ -266,6 +278,12 @@ func traducirUnico(err error) error {
 	return err
 }
 
+// esInterbloqueo indica si Postgres abortó la tx por deadlock (40P01).
+func esInterbloqueo(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && pg.Code == "40P01"
+}
+
 // esDominio indica si err es uno de los errores de dominio (no se envuelve).
 func esDominio(err error) bool {
 	for _, d := range []error{ErrVehiculoNoEncontrado, ErrVehiculoInactivo, ErrVehicleIDInvalido,
@@ -279,17 +297,28 @@ func esDominio(err error) bool {
 
 // ejecutar corre fn en una tx con el vehículo bloqueado y activo, y normaliza el
 // error: los de dominio salen tal cual; el resto se envuelve con la operación.
+//
+// Un interbloqueo (40P01) aborta la tx entera sin efectos: se reintenta hasta
+// intentosTx veces. shortcut: el orden de locks (vehículo y luego enlace) no
+// debería producir ciclos; si tras los reintentos persiste, sale como error
+// genérico (500). Subir a 409 si se observa en producción.
 func (r *Repositorio) ejecutar(ctx context.Context, op string, vehiculoID uuid.UUID, exigirActivo bool, fn func(tx pgx.Tx) error) error {
-	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
-		estado, err := bloquearVehiculo(ctx, tx, vehiculoID)
-		if err != nil {
-			return err
+	var err error
+	for range intentosTx {
+		err = pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+			estado, err := bloquearVehiculo(ctx, tx, vehiculoID)
+			if err != nil {
+				return err
+			}
+			if exigirActivo && estado != string(catclient.VehiculoEstadoActiva) {
+				return ErrVehiculoInactivo
+			}
+			return fn(tx)
+		})
+		if !esInterbloqueo(err) {
+			break
 		}
-		if exigirActivo && estado != string(catclient.VehiculoEstadoActiva) {
-			return ErrVehiculoInactivo
-		}
-		return fn(tx)
-	})
+	}
 	if err = traducirUnico(err); err != nil {
 		if esDominio(err) {
 			return err
@@ -300,6 +329,9 @@ func (r *Repositorio) ejecutar(ctx context.Context, op string, vehiculoID uuid.U
 }
 
 // Crear abre la primera vigencia del vehículo (causa `alta`) desde `ahora`.
+// El 400 por vehicle_id inválido gana al 404 y al 409: es validación de entrada
+// y se evalúa antes de buscar (interpretación del contrato tracer.53, que no
+// ordena el 400 frente a la lista 404 → 409 → reglas).
 // Precedencia: 400 (vehicle_id) → 404 vehículo → 409 inactivo → 409 el vehículo
 // ya tiene enlace → 409 el vehicle_id ya está enlazado a otro vehículo.
 func (r *Repositorio) Crear(ctx context.Context, vehiculoID uuid.UUID, vehicleID string, ahora time.Time) (catclient.EnlaceMotive, error) {
@@ -329,7 +361,8 @@ func (r *Repositorio) Crear(ctx context.Context, vehiculoID uuid.UUID, vehicleID
 // Cambiar cierra la vigencia actual y abre otra con el vehicle_id nuevo (ambas
 // con causa `cambio`), con vigente_hasta del cierre IGUAL al vigente_desde de la
 // apertura. Si el vehicle_id ya es el vigente, devuelve el enlace actual sin
-// crear vigencia ni evento (idempotente). Precedencia: 400 → 404 vehículo → 409
+// crear vigencia ni evento (idempotente). El 400 gana al 404/409 (validación de
+// entrada, misma interpretación del contrato que en Crear). Precedencia: 400 → 404 vehículo → 409
 // inactivo → 404 sin enlace vigente → 409 vehicle_id enlazado a otro vehículo.
 func (r *Repositorio) Cambiar(ctx context.Context, vehiculoID uuid.UUID, vehicleID string, ahora time.Time) (catclient.EnlaceMotive, error) {
 	if err := ValidarVehicleID(vehicleID); err != nil {
@@ -431,10 +464,14 @@ func (r *Repositorio) Obtener(ctx context.Context, vehiculoID uuid.UUID) (catcli
 func (r *Repositorio) Listar(ctx context.Context, cursor *catclient.Cursor, soloVigentes bool) (catclient.PaginaEnlacesMotive, error) {
 	desde := ""
 	if cursor != nil {
-		if _, err := uuid.Parse(*cursor); err != nil {
+		// Solo la forma canónica 8-4-4-4-12: uuid.Parse también acepta
+		// `urn:uuid:…`, llaves y sin guiones, que el `::uuid` de Postgres sí
+		// admite a veces o no; se compara contra la forma de salida.
+		u, err := uuid.Parse(*cursor)
+		if err != nil || u.String() != strings.ToLower(*cursor) {
 			return catclient.PaginaEnlacesMotive{}, ErrCursorInvalido
 		}
-		desde = *cursor
+		desde = u.String()
 	}
 	rows, err := r.db.Query(ctx, `
 		SELECT `+columnas+` FROM catalogos.enlace_motive
