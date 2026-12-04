@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AI27-Tech/pf-pkg-platform-go/inbox"
+	"github.com/AI27-Tech/pf-pkg-platform-go/migrate"
 	"github.com/AI27-Tech/pf-pkg-platform-go/outbox"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/dbtest"
 	"github.com/AI27-Tech/pf-svc-catalogos/migrations"
@@ -134,6 +135,16 @@ func TestGrants(t *testing.T) {
 	mustExec(t, ctx, pool, `UPDATE catalogos.umbral_frescura SET umbral_segundos = 600, version = version + 1, actualizado_en = now()`,
 		"svc_catalogos debe poder reemplazar el umbral de frescura")
 
+	// Enlace de Motive (0015/0016, E2-T12): una vigencia nueva es un INSERT y
+	// cerrarla es un UPDATE solo de vigente_hasta y causa_cierre (P8).
+	enlaceID := "88888888-8888-8888-8888-888888888888"
+	mustExec(t, ctx, pool,
+		fmt.Sprintf(`INSERT INTO catalogos.enlace_motive (enlace_id, vehicle_id, vehiculo_id, causa) VALUES ('%s', 'M-1', '%s', 'alta')`, enlaceID, vehiculoID),
+		"svc_catalogos debe poder abrir una vigencia del enlace de Motive")
+	mustExec(t, ctx, pool,
+		fmt.Sprintf(`UPDATE catalogos.enlace_motive SET vigente_hasta = now() + interval '1 second', causa_cierre = 'quitado' WHERE enlace_id = '%s'`, enlaceID),
+		"svc_catalogos debe poder cerrar una vigencia del enlace de Motive")
+
 	// Publicar catalogo.actualizado con el publicador real, en una tx.
 	inTx(t, ctx, pool, "svc_catalogos debe poder publicar en su outbox", func(tx pgx.Tx) error {
 		return outbox.NewPublisher().Publish(ctx, tx, outbox.Event{
@@ -175,6 +186,12 @@ func TestGrants(t *testing.T) {
 			"no se borra en firme un valor de catálogo (P8)"},
 		{`UPDATE catalogos.valor_catalogo SET etiqueta = 'otra'`, "permission denied for table valor_catalogo",
 			"no se reescribe una versión de valor: solo se cierra su vigencia (P8)"},
+		{`DELETE FROM catalogos.enlace_motive`, "permission denied for table enlace_motive",
+			"no se borra en firme una vigencia del enlace (P8)"},
+		{`UPDATE catalogos.enlace_motive SET vehicle_id = 'otro'`, "permission denied for table enlace_motive",
+			"no se reescribe una vigencia del enlace: solo se cierra (P8)"},
+		{`UPDATE catalogos.enlace_motive SET vigente_desde = now()`, "permission denied for table enlace_motive",
+			"el inicio de una vigencia no se reescribe"},
 		{`DELETE FROM catalogos.umbral_frescura`, "permission denied for table umbral_frescura",
 			"el umbral de frescura no se borra"},
 		{`DELETE FROM catalogos.outbox`, "permission denied for table outbox", "no se borra el outbox"},
@@ -274,4 +291,72 @@ func mustDeny(t *testing.T, ctx context.Context, pool *pgxpool.Pool, sql, wantEr
 	if !strings.Contains(err.Error(), wantErr) {
 		t.Fatalf("%s: se esperaba un error con %q, se obtuvo: %v", msg, wantErr, err)
 	}
+}
+
+// TestMigracionesReaplicables: aplicar el módulo completo dos veces con
+// migrate.Aplicar (v0.1.9 aquí; core, con v0.1.13, lo hace en cada arranque) no falla, no duplica ni
+// pierde datos, y deja los grants de TODAS las tablas, incluida enlace_motive:
+// 0002 revoca todo y los archivos de grants posteriores lo vuelven a otorgar.
+func TestMigracionesReaplicables(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	admin, closeAdmin := dbtest.AdminConn(t, ctx)
+	defer closeAdmin()
+	cleanup := func() {
+		dbtest.Exec(t, ctx, admin, "DROP SCHEMA IF EXISTS catalogos CASCADE")
+		dbtest.Exec(t, ctx, admin, "DROP ROLE IF EXISTS svc_catalogos")
+	}
+	cleanup()
+	defer cleanup()
+
+	modulo := migrate.Modulo{Nombre: "catalogos", Esquemas: []migrate.Esquema{
+		{Nombre: schema, Rol: role, FS: migrations.FS, Dir: schema},
+	}}
+	aplicar := func() {
+		t.Helper()
+		// Abrimos la tx a mano y la pasamos como Ejecutor: esto NO ejercita la
+		// transacción única, el advisory lock ni el lock_timeout de migrate.Aplicar
+		// de platform-go v0.1.13 (este repo fija v0.1.9). Solo prueba que 0002 +
+		// los grants posteriores son reaplicables dentro de una tx. En producción
+		// manda el pin de core (v0.1.13).
+		err := pgx.BeginFunc(ctx, admin, func(tx pgx.Tx) error {
+			return migrate.Aplicar(ctx, modulo, func(string) (migrate.Ejecutor, error) { return tx, nil })
+		})
+		if err != nil {
+			t.Fatalf("migrate.Aplicar: %v", err)
+		}
+	}
+	aplicar()
+
+	// Datos que la segunda pasada no debe tocar: una vigencia abierta del enlace y
+	// el umbral de frescura fijado.
+	vehiculoID, enlaceID := "33333333-3333-3333-3333-333333333333", "88888888-8888-8888-8888-888888888888"
+	dbtest.Exec(t, ctx, admin, fmt.Sprintf(`INSERT INTO catalogos.vehiculo (id, version, tipo, estado, cliente_id) VALUES ('%s', 1, 'coche', 'activa', gen_random_uuid())`, vehiculoID))
+	dbtest.Exec(t, ctx, admin, fmt.Sprintf(`INSERT INTO catalogos.enlace_motive (enlace_id, vehicle_id, vehiculo_id, causa) VALUES ('%s', 'M-1', '%s', 'alta')`, enlaceID, vehiculoID))
+	dbtest.Exec(t, ctx, admin, `UPDATE catalogos.umbral_frescura SET umbral_segundos = 777`)
+
+	aplicar() // segunda pasada: el estado de arranque normal
+
+	var filas, umbral int
+	if err := admin.QueryRow(ctx, `SELECT count(*) FROM catalogos.enlace_motive WHERE enlace_id = $1 AND vigente_hasta IS NULL`, enlaceID).Scan(&filas); err != nil || filas != 1 {
+		t.Fatalf("la vigencia del enlace tras reaplicar: %d filas (%v); quiere 1 intacta", filas, err)
+	}
+	if err := admin.QueryRow(ctx, `SELECT umbral_segundos FROM catalogos.umbral_frescura`).Scan(&umbral); err != nil || umbral != 777 {
+		t.Fatalf("umbral tras reaplicar = %d (%v); quiere 777", umbral, err)
+	}
+
+	// Los grants sobreviven a la segunda pasada, tabla por tabla.
+	pool, closePool := dbtest.PoolAs(t, ctx, role, schema)
+	defer closePool()
+	for _, tabla := range []string{"cliente", "contrato", "sla", "custodio", "vehiculo", "vehiculo_documento", "valor_catalogo", "gps", "umbral_frescura", "enlace_motive", "outbox", "inbox_evento"} {
+		mustExec(t, ctx, pool, "SELECT 1 FROM catalogos."+tabla+" LIMIT 1", "svc_catalogos debe leer "+tabla+" tras reaplicar")
+	}
+	mustExec(t, ctx, pool,
+		fmt.Sprintf(`UPDATE catalogos.enlace_motive SET vigente_hasta = now() + interval '1 second', causa_cierre = 'quitado' WHERE enlace_id = '%s'`, enlaceID),
+		"svc_catalogos debe poder cerrar la vigencia tras reaplicar")
+	mustExec(t, ctx, pool,
+		`INSERT INTO catalogos.enlace_motive (enlace_id, vehicle_id, vehiculo_id, causa) VALUES (gen_random_uuid(), 'M-2', '33333333-3333-3333-3333-333333333333', 'alta')`,
+		"svc_catalogos debe poder abrir una vigencia tras reaplicar")
+	mustDeny(t, ctx, pool, `DELETE FROM catalogos.enlace_motive`, "permission denied for table enlace_motive", "sigue sin poder borrar tras reaplicar")
+	mustDeny(t, ctx, pool, `UPDATE catalogos.enlace_motive SET vehicle_id = 'x'`, "permission denied for table enlace_motive", "sigue sin poder reescribir tras reaplicar")
 }
