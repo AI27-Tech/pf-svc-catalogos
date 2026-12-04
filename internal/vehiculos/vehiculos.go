@@ -9,6 +9,7 @@ import (
 	catclient "github.com/AI27-Tech/pf-pkg-contracts/packages/api-client-go/catalogos"
 	"github.com/AI27-Tech/pf-pkg-platform-go/outbox"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal"
+	"github.com/AI27-Tech/pf-svc-catalogos/internal/enlaces"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -302,6 +303,15 @@ func (r *Repositorio) Actualizar(ctx context.Context, id catclient.Id, c catclie
 			return errors.New("insert sin RETURNING")
 		}
 		nuevo = items[0]
+
+		// Baja (DEC-163 #10): pasar a `inactiva` cierra el enlace vigente de
+		// Motive y publica enlace_motive.cambiado en esta misma tx (P17).
+		// Reactivar no lo restituye: una persona lo vuelve a crear.
+		if estado == string(catclient.VehiculoEstadoInactiva) {
+			if err := enlaces.CerrarPorBaja(ctx, r.pub, tx, id, ahora); err != nil {
+				return err
+			}
+		}
 
 		return internal.PublicarActualizacion(ctx, r.pub, tx, internal.EntidadActualizada{
 			Entidad: "vehiculo", EntidadID: id.String(), Version: nuevaVersion,
