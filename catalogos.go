@@ -30,6 +30,7 @@ import (
 	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/clientes"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/custodios"
+	"github.com/AI27-Tech/pf-svc-catalogos/internal/enlaces"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/gps"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/parametros"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/sla"
@@ -96,28 +97,36 @@ type Module struct {
 	sla        *sla.Repositorio
 	gps        *gps.Repositorio
 	parametros *parametros.Repositorio
+	enlaces    *enlaces.Repositorio
 	relay      worker.Worker // nil sin BusPublisher
+	// republicador siembra el estado inicial de enlace_motive.cambiado al
+	// arrancar; nil sin BusPublisher (sin bus no hay quien consuma).
+	republicador worker.Worker
 }
 
 // New construye el módulo con sus pools y puertos ya resueltos. No lee entorno
 // (00 regla 4): la raíz le pasa todo construido.
 func New(p Pools, d Deps) (*Module, error) {
-	var relay worker.Worker
+	var relay, republicador worker.Worker
+	repEnlaces := enlaces.NewRepositorio(p.Catalogos)
 	if d.BusPublisher != nil {
 		relay = outbox.NewRelay("outbox-relay:catalogos", p.Catalogos, d.BusPublisher, outbox.RelayOpciones{})
+		republicador = enlaces.NewRepublicador(repEnlaces)
 	}
 	return &Module{
-		relay:      relay,
-		pools:      p,
-		deps:       d,
-		vehiculos:  vehiculos.NewRepositorio(p.Catalogos),
-		custodios:  custodios.NewRepositorio(p.Catalogos),
-		tipos:      tipos.NewRepositorio(p.Catalogos),
-		contratos:  clientes.NewRepositorioContrato(p.Catalogos),
-		clientes:   clientes.NewRepositorioCliente(p.Catalogos),
-		sla:        sla.NewRepositorio(p.Catalogos),
-		gps:        gps.NewRepositorio(p.Catalogos),
-		parametros: parametros.NewRepositorio(p.Catalogos),
+		relay:        relay,
+		republicador: republicador,
+		enlaces:      repEnlaces,
+		pools:        p,
+		deps:         d,
+		vehiculos:    vehiculos.NewRepositorio(p.Catalogos),
+		custodios:    custodios.NewRepositorio(p.Catalogos),
+		tipos:        tipos.NewRepositorio(p.Catalogos),
+		contratos:    clientes.NewRepositorioContrato(p.Catalogos),
+		clientes:     clientes.NewRepositorioCliente(p.Catalogos),
+		sla:          sla.NewRepositorio(p.Catalogos),
+		gps:          gps.NewRepositorio(p.Catalogos),
+		parametros:   parametros.NewRepositorio(p.Catalogos),
 	}, nil
 }
 
@@ -658,6 +667,77 @@ func (m *Module) Routes(mux *http.ServeMux) {
 		escribirJSON(w, http.StatusOK, s)
 	})
 
+	// --- Enlace de vehículos de Motive (E2-T12, DEC-163, tracer.53). La guarda
+	// de rol (administrador, coordinador, jefe_operativo) la aplica el bff.
+	mux.HandleFunc("GET /api/v1/vehiculos/{id}/enlace-motive", func(w http.ResponseWriter, r *http.Request) {
+		id, err := uuid.Parse(r.PathValue("id"))
+		if err != nil {
+			escribirError(w, platformerrors.NewValidacion("id de vehículo inválido"))
+			return
+		}
+		e, err := q.ObtenerEnlaceMotiveVehiculo(r.Context(), id)
+		if err != nil {
+			escribirError(w, err)
+			return
+		}
+		escribirJSON(w, http.StatusOK, e)
+	})
+	enlaceConCuerpo := func(exito int, op func(context.Context, catclient.Id, catclient.EnlaceMotiveEntrada) (*catclient.EnlaceMotive, error)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			id, err := uuid.Parse(r.PathValue("id"))
+			if err != nil {
+				escribirError(w, platformerrors.NewValidacion("id de vehículo inválido"))
+				return
+			}
+			var entrada catclient.EnlaceMotiveEntrada
+			if err := json.NewDecoder(r.Body).Decode(&entrada); err != nil {
+				escribirError(w, platformerrors.NewValidacion("cuerpo inválido"))
+				return
+			}
+			e, err := op(r.Context(), id, entrada)
+			if err != nil {
+				escribirError(w, err)
+				return
+			}
+			escribirJSON(w, exito, e)
+		}
+	}
+	mux.HandleFunc("POST /api/v1/vehiculos/{id}/enlace-motive", enlaceConCuerpo(http.StatusCreated, cmd.CrearEnlaceMotive))
+	mux.HandleFunc("PUT /api/v1/vehiculos/{id}/enlace-motive", enlaceConCuerpo(http.StatusOK, cmd.CambiarEnlaceMotive))
+	mux.HandleFunc("DELETE /api/v1/vehiculos/{id}/enlace-motive", func(w http.ResponseWriter, r *http.Request) {
+		id, err := uuid.Parse(r.PathValue("id"))
+		if err != nil {
+			escribirError(w, platformerrors.NewValidacion("id de vehículo inválido"))
+			return
+		}
+		if err := cmd.QuitarEnlaceMotive(r.Context(), id); err != nil {
+			escribirError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /api/v1/enlaces-motive", func(w http.ResponseWriter, r *http.Request) {
+		soloVigentes := true // default del contrato
+		switch r.URL.Query().Get("solo_vigentes") {
+		case "", "true":
+		case "false":
+			soloVigentes = false
+		default:
+			escribirError(w, platformerrors.NewValidacion("solo_vigentes debe ser true o false"))
+			return
+		}
+		var cursor *catclient.Cursor
+		if raw := r.URL.Query().Get("cursor"); raw != "" {
+			cursor = &raw
+		}
+		pag, err := q.ListarEnlacesMotive(r.Context(), cursor, soloVigentes)
+		if err != nil {
+			escribirError(w, err)
+			return
+		}
+		escribirJSON(w, http.StatusOK, pag)
+	})
+
 	// GET /api/v1/parametros/frescura-posicion — umbral vigente (DEC-159 #16.12).
 	mux.HandleFunc("GET /api/v1/parametros/frescura-posicion", func(w http.ResponseWriter, r *http.Request) {
 		u, err := q.ObtenerUmbralFrescura(r.Context())
@@ -760,14 +840,18 @@ func codigoDe(c platformerrors.Category) string {
 
 // Workers devuelve los workers embebidos del módulo (ADR 29 §6). La raíz decide
 // arrancarlos. Hoy es el relay de su outbox, que publica catalogo.actualizado
-// para que operacion invalide su caché de aptitud (DT-22); sin BusPublisher
-// la lista va vacía. Falta el consumidor de sesion.revocada (DEC-057/058), que
+// para que operacion invalide su caché de aptitud (DT-22), y el republicador del
+// estado inicial de los enlaces de Motive (enlace_motive.cambiado, causa
+// `republicacion`, que se dispara al arrancar el worker); sin BusPublisher la
+// lista va vacía. Falta el consumidor de sesion.revocada (DEC-057/058), que
 // llega cuando la arista a identidad esté resuelta.
 func (m *Module) Workers() []worker.Worker {
 	if m.relay == nil {
 		return nil
 	}
-	return []worker.Worker{m.relay}
+	// El relay va primero; el republicador siembra enlace_motive.cambiado al
+	// arrancar (E2-T12) y se puede repetir sin duplicar efectos.
+	return []worker.Worker{m.relay, m.republicador}
 }
 
 // Consultas expone los casos de uso que otros módulos consumen en proceso
@@ -839,6 +923,16 @@ type ConsultasAPI interface {
 	// ObtenerUmbralFrescura devuelve el umbral de frescura de la posición GPS
 	// (obtenerUmbralFrescura, DEC-159 #16.12): 300 s si nadie lo ha fijado.
 	ObtenerUmbralFrescura(ctx context.Context) (*catclient.UmbralFrescura, error)
+	// ObtenerEnlaceMotiveVehiculo devuelve el enlace vigente del vehículo con
+	// Motive (Vigente nil si no tiene: «pendiente de enlazar», no error) y las
+	// vigencias cerradas, de la más reciente a la más antigua
+	// (obtenerEnlaceMotiveVehiculo, DEC-163). NoEncontrado si el vehículo no existe.
+	ObtenerEnlaceMotiveVehiculo(ctx context.Context, vehiculoID catclient.Id) (*catclient.EnlaceMotiveVehiculo, error)
+	// ListarEnlacesMotive devuelve una página de enlaces ordenada por enlace_id,
+	// con cursor por enlace_id (listarEnlacesMotive). soloVigentes=true es el
+	// default del contrato; el cursor solo vale con el mismo valor con que se
+	// obtuvo. Un cursor que no es id es Validacion.
+	ListarEnlacesMotive(ctx context.Context, cursor *catclient.Cursor, soloVigentes bool) (*catclient.PaginaEnlacesMotive, error)
 }
 
 // ComandosAPI es la superficie de ESCRITURA administrativa de catalogos (E5,
@@ -896,6 +990,21 @@ type ComandosAPI interface {
 	// entidad_id `frescura-posicion`) en la misma tx. umbral_segundos < 1 es
 	// Validacion (400). La guarda de rol es del bff.
 	FijarUmbralFrescura(ctx context.Context, e catclient.UmbralFrescuraEntrada) (*catclient.UmbralFrescura, error)
+	// CrearEnlaceMotive abre el enlace del vehículo con un vehicle_id de Motive
+	// (crearEnlaceMotive, DEC-163): publica enlace_motive.cambiado (alta) en la
+	// misma tx. Validacion si vehicle_id va vacío o con espacios (también
+	// Unicode); luego NoEncontrado si el vehículo no existe; Conflicto si está
+	// inactivo, si ya tiene enlace vigente o si el vehicle_id ya está enlazado a
+	// otro vehículo. La guarda de rol es del bff.
+	CrearEnlaceMotive(ctx context.Context, vehiculoID catclient.Id, e catclient.EnlaceMotiveEntrada) (*catclient.EnlaceMotive, error)
+	// CambiarEnlaceMotive cierra la vigencia y abre otra (cambiarEnlaceMotive):
+	// dos eventos, con vigente_hasta del cierre igual al vigente_desde de la
+	// apertura. Idempotente si el vehicle_id ya es el vigente (sin evento).
+	// Mismos 400/404/409 que crear, y NoEncontrado si no hay enlace vigente.
+	CambiarEnlaceMotive(ctx context.Context, vehiculoID catclient.Id, e catclient.EnlaceMotiveEntrada) (*catclient.EnlaceMotive, error)
+	// QuitarEnlaceMotive cierra la vigencia sin borrarla (quitarEnlaceMotive).
+	// NoEncontrado si el vehículo no existe o no tiene enlace vigente.
+	QuitarEnlaceMotive(ctx context.Context, vehiculoID catclient.Id) error
 }
 
 // Comandos expone la superficie de escritura administrativa.
@@ -1209,4 +1318,64 @@ func (c *comandos) FijarUmbralFrescura(ctx context.Context, e catclient.UmbralFr
 		return nil, err
 	}
 	return &u, nil
+}
+
+// errorEnlace traduce los errores de dominio de enlaces a la taxonomía de la
+// plataforma (misma categoría por HTTP y en proceso, I3).
+func errorEnlace(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, enlaces.ErrVehiculoNoEncontrado):
+		return platformerrors.NewNoEncontrado("vehículo no encontrado")
+	case errors.Is(err, enlaces.ErrVehiculoInactivo):
+		return platformerrors.NewConflicto("el vehículo está inactivo: no se le puede enlazar un vehículo de Motive")
+	case errors.Is(err, enlaces.ErrVehicleIDInvalido):
+		return platformerrors.NewValidacion("vehicle_id es obligatorio y no puede contener espacios")
+	case errors.Is(err, enlaces.ErrVehiculoYaEnlazado):
+		return platformerrors.NewConflicto("el vehículo ya tiene un enlace vigente: se cambia, no se crea")
+	case errors.Is(err, enlaces.ErrVehicleIDEnUso):
+		return platformerrors.NewConflicto("el vehicle_id de Motive ya está enlazado a otro vehículo")
+	case errors.Is(err, enlaces.ErrSinEnlace):
+		return platformerrors.NewNoEncontrado("el vehículo no tiene enlace vigente")
+	case errors.Is(err, enlaces.ErrCursorInvalido):
+		return platformerrors.NewValidacion("cursor inválido")
+	}
+	return err
+}
+
+func (c *consultas) ObtenerEnlaceMotiveVehiculo(ctx context.Context, vehiculoID catclient.Id) (*catclient.EnlaceMotiveVehiculo, error) {
+	e, err := c.m.enlaces.Obtener(ctx, vehiculoID)
+	if err != nil {
+		return nil, errorEnlace(err)
+	}
+	return &e, nil
+}
+
+func (c *consultas) ListarEnlacesMotive(ctx context.Context, cursor *catclient.Cursor, soloVigentes bool) (*catclient.PaginaEnlacesMotive, error) {
+	pag, err := c.m.enlaces.Listar(ctx, cursor, soloVigentes)
+	if err != nil {
+		return nil, errorEnlace(err)
+	}
+	return &pag, nil
+}
+
+func (c *comandos) CrearEnlaceMotive(ctx context.Context, vehiculoID catclient.Id, e catclient.EnlaceMotiveEntrada) (*catclient.EnlaceMotive, error) {
+	en, err := c.m.enlaces.Crear(ctx, vehiculoID, e.VehicleId, time.Now())
+	if err != nil {
+		return nil, errorEnlace(err)
+	}
+	return &en, nil
+}
+
+func (c *comandos) CambiarEnlaceMotive(ctx context.Context, vehiculoID catclient.Id, e catclient.EnlaceMotiveEntrada) (*catclient.EnlaceMotive, error) {
+	en, err := c.m.enlaces.Cambiar(ctx, vehiculoID, e.VehicleId, time.Now())
+	if err != nil {
+		return nil, errorEnlace(err)
+	}
+	return &en, nil
+}
+
+func (c *comandos) QuitarEnlaceMotive(ctx context.Context, vehiculoID catclient.Id) error {
+	return errorEnlace(c.m.enlaces.Quitar(ctx, vehiculoID, time.Now()))
 }
