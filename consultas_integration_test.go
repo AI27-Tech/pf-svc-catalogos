@@ -345,8 +345,8 @@ func TestRelayPublicaCatalogoActualizado(t *testing.T) {
 	pub := &publicadorRegistro{}
 	m := moduloConDeps(t, ctx, catalogos.Deps{BusPublisher: pub})
 	workers := m.Workers()
-	if len(workers) != 2 || workers[0].Name() != "outbox-relay:catalogos" || workers[1].Name() != "republicar-enlaces:catalogos" {
-		t.Fatalf("workers = %v; quiere outbox-relay:catalogos y republicar-enlaces:catalogos", workers)
+	if len(workers) != 3 || workers[0].Name() != "outbox-relay:catalogos" || workers[1].Name() != "republicar-enlaces:catalogos" || workers[2].Name() != "republicar-parametros:catalogos" {
+		t.Fatalf("workers = %v; quiere relay, enlaces y parametros", workers)
 	}
 	v, err := m.Comandos().CrearVehiculo(ctx, catclient.VehiculoEntrada{Tipo: catclient.Coche, Estado: catclient.Activa})
 	if err != nil {
