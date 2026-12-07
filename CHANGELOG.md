@@ -1,5 +1,28 @@
 # CHANGELOG
 
+## 2026:12:07 16:16 — Tiempo de alerta de pérdida de señal y evento `parametro.cambiado` (tracer.55, E2-T14, DEC-166)
+
+**Para quién:** `pf-svc-core` (sube el pin y adapta el puerto en proceso con `ObtenerUmbralAlertaSinSenal` y `FijarUmbralAlertaSinSenal`), `pf-svc-bff` (guarda de rol `administrador` y `coordinador`, reenvío) y `pf-svc-procesamiento` (consumidor durable de `parametro.cambiado`). Para quien mantiene el servicio: dos migraciones aditivas, dos rutas, un evento y un worker.
+
+**Resumen:** implementa `obtenerUmbralAlertaSinSenal` y `fijarUmbralAlertaSinSenal` de `catalogos.yaml` `v0.1.0-tracer.55` y publica `parametro.cambiado` para `frescura_posicion` y `alerta_sin_senal`.
+
+**Comportamiento:**
+- **Parámetro `alerta_sin_senal`:** `GET|PUT /api/v1/parametros/alerta-sin-senal`, fila única con valor inicial 60 s, misma forma y validación que el umbral de frescura: 400 si el valor es menor que 1, mayor que 2147483647 (int32 del evento), no entero o el cuerpo es inválido. La guarda de rol no está aquí: la aplica el `bff`.
+- **`parametro.cambiado`:** cada PUT exitoso de cualquiera de los dos parámetros lo escribe en la outbox en la MISMA tx (P17), con `nombre` como agregado y `valor_segundos`, `cambiado_en`; versión 1, sensibilidad amplia. Los dos PUT siguen emitiendo también `catalogo.actualizado` (entidad `parametro`; el id nuevo es `alerta-sin-senal`).
+- **`cambiado_en` estrictamente creciente por nombre:** `actualizado_en = greatest(now(), anterior + 1 µs)`. Es el mismo instante que guarda la fila, así que la republicación lleva el original.
+- **Republicación al arrancar:** worker `republicar-parametros:catalogos` (tercero de `Workers()`, solo con `BusPublisher`). Publica el valor vigente de cada parámetro fijado alguna vez (`version > 1`) con su `cambiado_en` ORIGINAL; `ocurrido_en` del sobre sí es el instante de republicar. Un parámetro nunca fijado no se republica (rige el valor inicial del consumidor). Es repetible: un advisory lock serializa réplicas y no se apila un aviso mientras el mismo siga pendiente en la outbox. Reusa el ciclo de reintento y `Ready` del republicador de enlaces (`enlaces.NewRepublicadorDe`). `shortcut:` «fijado» es `version > 1`; una fila borrada a mano y reinsertada por el upsert quedaría sin republicar, y se sube a una columna `fijado` si ocurre.
+- **Despliegue (nota del contrato):** el fanout y `procesamiento` deben aceptar `parametro.cambiado` antes de reiniciar este servicio; al reiniciar republica el valor vigente.
+
+**Cambios:**
+- `migrations/catalogos/0017_umbral_alerta_sin_senal.sql` y `0018_umbral_alerta_sin_senal_grants.sql` (SELECT, INSERT, UPDATE; sin DELETE). Idempotentes.
+- `internal/parametros/`: `umbral.go` generalizado por parámetro (`ObtenerAlerta`, `FijarAlerta`, publicación de `parametro.cambiado`), `republicacion.go` (`Republicar`).
+- `internal/enlaces/republicacion.go`: `NewRepublicadorDe` para reusar el worker.
+- `catalogos.go`: rutas, `ConsultasAPI.ObtenerUmbralAlertaSinSenal`, `ComandosAPI.FijarUmbralAlertaSinSenal` y el tercer worker (I3: misma semántica por HTTP y en proceso).
+- `go.mod`/`go.sum`: `api-client-go` de `tracer.53` a `tracer.55`. `go build ./...` inmediato (§8): sin renombres de enum.
+- Pruebas: `parametro_cambiado_integration_test.go` (semilla, 400, eventos validados contra `ParametroCambiado` con `protojson`, monotonía incluso con el reloj atrasado, frescura publica el evento, republicación con `cambiado_en` original, sin apilar, parámetro sin fijar), `internal/parametros/umbral_test.go`, `migrations/grants_integration_test.go` (grants y reaplicación de la tabla nueva) y `consultas_integration_test.go` (tres workers).
+
+**Verificado:** `gofmt -l .` vacío, `go vet ./...`, `go build ./...` y `./cmd/api`, `arch-test@v0.1.1` OK. `go test -count=1 -p 1 ./...` en verde con `CATALOGOS_TEST_DB` contra un Postgres 18 efímero, y las pruebas nuevas con `-race`. Mutaciones que hacen fallar su prueba: `actualizado_en = now()` sin monotonía y republicar con `cambiado_en` = ahora.
+
 ## 2026:12:04 16:50 — Enlace de vehículos de Motive (tracer.53, E2-T12, DEC-163)
 
 **Para quién:** `pf-svc-bff` (guarda de rol: `administrador`, `coordinador` y `jefe_operativo`; arma «sin enlazar» y las sugerencias), `pf-svc-procesamiento` (consumidor durable de `enlace_motive.cambiado`) y `pf-svc-core`, que debe subir su pin y adaptar el puerto en proceso con los cinco métodos nuevos. Para quien mantiene el servicio: dos migraciones aditivas, cinco rutas, un evento nuevo y un worker nuevo.

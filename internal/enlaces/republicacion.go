@@ -73,30 +73,39 @@ func (r *Repositorio) Republicar(ctx context.Context) (int, error) {
 // que se cancele el contexto. Ready falla hasta que la primera republicación
 // termina: el servicio no se declara listo sin haber sembrado el estado inicial.
 type Republicador struct {
-	repo  *Repositorio
-	hecho atomic.Bool
+	nombre     string
+	republicar func(context.Context) (int, error)
+	hecho      atomic.Bool
 }
 
 // NewRepublicador construye el worker sobre el repositorio.
-func NewRepublicador(repo *Repositorio) *Republicador { return &Republicador{repo: repo} }
+func NewRepublicador(repo *Repositorio) *Republicador {
+	return NewRepublicadorDe("republicar-enlaces:catalogos", repo.Republicar)
+}
+
+// NewRepublicadorDe da el mismo ciclo (reintento y Ready) a cualquier función
+// de republicación, p. ej. la de parametro.cambiado.
+func NewRepublicadorDe(nombre string, republicar func(context.Context) (int, error)) *Republicador {
+	return &Republicador{nombre: nombre, republicar: republicar}
+}
 
 // Name es el nombre estable del worker (etiqueta de métricas y logs).
-func (w *Republicador) Name() string { return "republicar-enlaces:catalogos" }
+func (w *Republicador) Name() string { return w.nombre }
 
 // Run republica el estado inicial y bloquea hasta que ctx se cancele.
 func (w *Republicador) Run(ctx context.Context) error {
 	espera := time.Second
 	for !w.hecho.Load() {
-		n, err := w.repo.Republicar(ctx)
+		n, err := w.republicar(ctx)
 		if err == nil {
 			w.hecho.Store(true)
-			slog.Info("enlaces de Motive republicados", slog.Int("eventos", n))
+			slog.Info("estado inicial republicado", slog.String("worker", w.nombre), slog.Int("eventos", n))
 			break
 		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		slog.Warn("republicación de enlaces fallida; se reintenta", slog.Any("error", err), slog.Duration("espera", espera))
+		slog.Warn("republicación fallida; se reintenta", slog.String("worker", w.nombre), slog.Any("error", err), slog.Duration("espera", espera))
 		select {
 		case <-ctx.Done():
 			return nil
@@ -111,7 +120,7 @@ func (w *Republicador) Run(ctx context.Context) error {
 // Ready es nil una vez que la republicación inicial terminó.
 func (w *Republicador) Ready(context.Context) error {
 	if !w.hecho.Load() {
-		return fmt.Errorf("enlaces: republicación inicial pendiente")
+		return fmt.Errorf("%s: republicación inicial pendiente", w.nombre)
 	}
 	return nil
 }
