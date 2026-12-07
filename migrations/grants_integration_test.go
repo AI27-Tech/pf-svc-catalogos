@@ -135,6 +135,10 @@ func TestGrants(t *testing.T) {
 	mustExec(t, ctx, pool, `UPDATE catalogos.umbral_frescura SET umbral_segundos = 600, version = version + 1, actualizado_en = now()`,
 		"svc_catalogos debe poder reemplazar el umbral de frescura")
 
+	// Tiempo de alerta de pérdida de señal (0017/0018): misma forma que el de frescura.
+	mustExec(t, ctx, pool, `UPDATE catalogos.umbral_alerta_sin_senal SET umbral_segundos = 90, version = version + 1, actualizado_en = now()`,
+		"svc_catalogos debe poder reemplazar el tiempo de alerta")
+
 	// Enlace de Motive (0015/0016, E2-T12): una vigencia nueva es un INSERT y
 	// cerrarla es un UPDATE solo de vigente_hasta y causa_cierre (P8).
 	enlaceID := "88888888-8888-8888-8888-888888888888"
@@ -194,6 +198,8 @@ func TestGrants(t *testing.T) {
 			"el inicio de una vigencia no se reescribe"},
 		{`DELETE FROM catalogos.umbral_frescura`, "permission denied for table umbral_frescura",
 			"el umbral de frescura no se borra"},
+		{`DELETE FROM catalogos.umbral_alerta_sin_senal`, "permission denied for table umbral_alerta_sin_senal",
+			"el tiempo de alerta no se borra"},
 		{`DELETE FROM catalogos.outbox`, "permission denied for table outbox", "no se borra el outbox"},
 		{`INSERT INTO catalogos.gps (id, identificador) VALUES (gen_random_uuid(), 'x')`, "permission denied for table gps",
 			"el catálogo de GPS es de solo lectura en V1"},
@@ -348,7 +354,7 @@ func TestMigracionesReaplicables(t *testing.T) {
 	// Los grants sobreviven a la segunda pasada, tabla por tabla.
 	pool, closePool := dbtest.PoolAs(t, ctx, role, schema)
 	defer closePool()
-	for _, tabla := range []string{"cliente", "contrato", "sla", "custodio", "vehiculo", "vehiculo_documento", "valor_catalogo", "gps", "umbral_frescura", "enlace_motive", "outbox", "inbox_evento"} {
+	for _, tabla := range []string{"cliente", "contrato", "sla", "custodio", "vehiculo", "vehiculo_documento", "valor_catalogo", "gps", "umbral_frescura", "umbral_alerta_sin_senal", "enlace_motive", "outbox", "inbox_evento"} {
 		mustExec(t, ctx, pool, "SELECT 1 FROM catalogos."+tabla+" LIMIT 1", "svc_catalogos debe leer "+tabla+" tras reaplicar")
 	}
 	mustExec(t, ctx, pool,
