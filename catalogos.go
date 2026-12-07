@@ -102,31 +102,36 @@ type Module struct {
 	// republicador siembra el estado inicial de enlace_motive.cambiado al
 	// arrancar; nil sin BusPublisher (sin bus no hay quien consuma).
 	republicador worker.Worker
+	// republicadorParametros siembra parametro.cambiado al arrancar (E2-T14).
+	republicadorParametros worker.Worker
 }
 
 // New construye el módulo con sus pools y puertos ya resueltos. No lee entorno
 // (00 regla 4): la raíz le pasa todo construido.
 func New(p Pools, d Deps) (*Module, error) {
-	var relay, republicador worker.Worker
+	var relay, republicador, republicadorParametros worker.Worker
 	repEnlaces := enlaces.NewRepositorio(p.Catalogos)
+	repParametros := parametros.NewRepositorio(p.Catalogos)
 	if d.BusPublisher != nil {
 		relay = outbox.NewRelay("outbox-relay:catalogos", p.Catalogos, d.BusPublisher, outbox.RelayOpciones{})
 		republicador = enlaces.NewRepublicador(repEnlaces)
+		republicadorParametros = enlaces.NewRepublicadorDe("republicar-parametros:catalogos", repParametros.Republicar)
 	}
 	return &Module{
-		relay:        relay,
-		republicador: republicador,
-		enlaces:      repEnlaces,
-		pools:        p,
-		deps:         d,
-		vehiculos:    vehiculos.NewRepositorio(p.Catalogos),
-		custodios:    custodios.NewRepositorio(p.Catalogos),
-		tipos:        tipos.NewRepositorio(p.Catalogos),
-		contratos:    clientes.NewRepositorioContrato(p.Catalogos),
-		clientes:     clientes.NewRepositorioCliente(p.Catalogos),
-		sla:          sla.NewRepositorio(p.Catalogos),
-		gps:          gps.NewRepositorio(p.Catalogos),
-		parametros:   parametros.NewRepositorio(p.Catalogos),
+		relay:                  relay,
+		republicador:           republicador,
+		republicadorParametros: republicadorParametros,
+		enlaces:                repEnlaces,
+		pools:                  p,
+		deps:                   d,
+		vehiculos:              vehiculos.NewRepositorio(p.Catalogos),
+		custodios:              custodios.NewRepositorio(p.Catalogos),
+		tipos:                  tipos.NewRepositorio(p.Catalogos),
+		contratos:              clientes.NewRepositorioContrato(p.Catalogos),
+		clientes:               clientes.NewRepositorioCliente(p.Catalogos),
+		sla:                    sla.NewRepositorio(p.Catalogos),
+		gps:                    gps.NewRepositorio(p.Catalogos),
+		parametros:             repParametros,
 	}, nil
 }
 
@@ -763,6 +768,30 @@ func (m *Module) Routes(mux *http.ServeMux) {
 		}
 		escribirJSON(w, http.StatusOK, u)
 	})
+
+	// GET y PUT /api/v1/parametros/alerta-sin-senal — tiempo de alerta de
+	// pérdida de señal (DEC-166 #5), misma forma que el umbral de frescura.
+	mux.HandleFunc("GET /api/v1/parametros/alerta-sin-senal", func(w http.ResponseWriter, r *http.Request) {
+		u, err := q.ObtenerUmbralAlertaSinSenal(r.Context())
+		if err != nil {
+			escribirError(w, err)
+			return
+		}
+		escribirJSON(w, http.StatusOK, u)
+	})
+	mux.HandleFunc("PUT /api/v1/parametros/alerta-sin-senal", func(w http.ResponseWriter, r *http.Request) {
+		var entrada catclient.UmbralAlertaSinSenalEntrada
+		if err := json.NewDecoder(r.Body).Decode(&entrada); err != nil {
+			escribirError(w, platformerrors.NewValidacion("cuerpo inválido"))
+			return
+		}
+		u, err := cmd.FijarUmbralAlertaSinSenal(r.Context(), entrada)
+		if err != nil {
+			escribirError(w, err)
+			return
+		}
+		escribirJSON(w, http.StatusOK, u)
+	})
 }
 
 // parsearIDs convierte la lista separada por coma del query param `ids` a UUIDs.
@@ -842,7 +871,8 @@ func codigoDe(c platformerrors.Category) string {
 // arrancarlos. Hoy es el relay de su outbox, que publica catalogo.actualizado
 // para que operacion invalide su caché de aptitud (DT-22), y el republicador del
 // estado inicial de los enlaces de Motive (enlace_motive.cambiado, causa
-// `republicacion`, que se dispara al arrancar el worker); sin BusPublisher la
+// `republicacion`, que se dispara al arrancar el worker) y el de los parámetros
+// (parametro.cambiado con su cambiado_en original, E2-T14); sin BusPublisher la
 // lista va vacía. Falta el consumidor de sesion.revocada (DEC-057/058), que
 // llega cuando la arista a identidad esté resuelta.
 func (m *Module) Workers() []worker.Worker {
@@ -851,7 +881,7 @@ func (m *Module) Workers() []worker.Worker {
 	}
 	// El relay va primero; el republicador siembra enlace_motive.cambiado al
 	// arrancar (E2-T12) y se puede repetir sin duplicar efectos.
-	return []worker.Worker{m.relay, m.republicador}
+	return []worker.Worker{m.relay, m.republicador, m.republicadorParametros}
 }
 
 // Consultas expone los casos de uso que otros módulos consumen en proceso
@@ -923,6 +953,10 @@ type ConsultasAPI interface {
 	// ObtenerUmbralFrescura devuelve el umbral de frescura de la posición GPS
 	// (obtenerUmbralFrescura, DEC-159 #16.12): 300 s si nadie lo ha fijado.
 	ObtenerUmbralFrescura(ctx context.Context) (*catclient.UmbralFrescura, error)
+
+	// ObtenerUmbralAlertaSinSenal devuelve el tiempo de alerta de pérdida de
+	// señal (obtenerUmbralAlertaSinSenal, DEC-166 #5): 60 s si nadie lo ha fijado.
+	ObtenerUmbralAlertaSinSenal(ctx context.Context) (*catclient.UmbralAlertaSinSenal, error)
 	// ObtenerEnlaceMotiveVehiculo devuelve el enlace vigente del vehículo con
 	// Motive (Vigente nil si no tiene: «pendiente de enlazar», no error) y las
 	// vigencias cerradas, de la más reciente a la más antigua
@@ -990,6 +1024,12 @@ type ComandosAPI interface {
 	// entidad_id `frescura-posicion`) en la misma tx. umbral_segundos < 1 es
 	// Validacion (400). La guarda de rol es del bff.
 	FijarUmbralFrescura(ctx context.Context, e catclient.UmbralFrescuraEntrada) (*catclient.UmbralFrescura, error)
+
+	// FijarUmbralAlertaSinSenal reemplaza el tiempo de alerta
+	// (fijarUmbralAlertaSinSenal, DEC-166 #5) y emite catalogo.actualizado
+	// (entidad `parametro`, entidad_id `alerta-sin-senal`) y parametro.cambiado en
+	// la misma tx. umbral_segundos fuera de 1..2147483647 es validación (400).
+	FijarUmbralAlertaSinSenal(ctx context.Context, e catclient.UmbralAlertaSinSenalEntrada) (*catclient.UmbralAlertaSinSenal, error)
 	// CrearEnlaceMotive abre el enlace del vehículo con un vehicle_id de Motive
 	// (crearEnlaceMotive, DEC-163): publica enlace_motive.cambiado (alta) en la
 	// misma tx. Validacion si vehicle_id va vacío o con espacios (también
@@ -1311,6 +1351,25 @@ func (c *consultas) ObtenerUmbralFrescura(ctx context.Context) (*catclient.Umbra
 
 func (c *comandos) FijarUmbralFrescura(ctx context.Context, e catclient.UmbralFrescuraEntrada) (*catclient.UmbralFrescura, error) {
 	u, err := c.m.parametros.Fijar(ctx, e)
+	if errors.Is(err, parametros.ErrUmbralInvalido) {
+		return nil, platformerrors.NewValidacion("umbral_segundos debe ser un entero entre 1 y 2147483647")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (c *consultas) ObtenerUmbralAlertaSinSenal(ctx context.Context) (*catclient.UmbralAlertaSinSenal, error) {
+	u, err := c.m.parametros.ObtenerAlerta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (c *comandos) FijarUmbralAlertaSinSenal(ctx context.Context, e catclient.UmbralAlertaSinSenalEntrada) (*catclient.UmbralAlertaSinSenal, error) {
+	u, err := c.m.parametros.FijarAlerta(ctx, e)
 	if errors.Is(err, parametros.ErrUmbralInvalido) {
 		return nil, platformerrors.NewValidacion("umbral_segundos debe ser un entero entre 1 y 2147483647")
 	}
