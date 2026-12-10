@@ -955,7 +955,7 @@ type ConsultasAPI interface {
 	ObtenerUmbralFrescura(ctx context.Context) (*catclient.UmbralFrescura, error)
 
 	// ObtenerUmbralAlertaSinSenal devuelve el tiempo de alerta de pérdida de
-	// señal (obtenerUmbralAlertaSinSenal, DEC-166 #5): 60 s si nadie lo ha fijado.
+	// señal (obtenerUmbralAlertaSinSenal, DEC-166 #5): 90 s si nadie lo ha fijado (0019; 0017 sembró 60).
 	ObtenerUmbralAlertaSinSenal(ctx context.Context) (*catclient.UmbralAlertaSinSenal, error)
 	// ObtenerEnlaceMotiveVehiculo devuelve el enlace vigente del vehículo con
 	// Motive (Vigente nil si no tiene: «pendiente de enlazar», no error) y las
