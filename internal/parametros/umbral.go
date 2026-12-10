@@ -64,8 +64,8 @@ func (r *Repositorio) Obtener(ctx context.Context) (catclient.UmbralFrescura, er
 	return catclient.UmbralFrescura{UmbralSegundos: s, ActualizadoEn: &en}, err
 }
 
-// ObtenerAlerta devuelve el tiempo de alerta vigente (60 s si nadie lo ha
-// fijado: la migración 0017 lo siembra).
+// ObtenerAlerta devuelve el tiempo de alerta vigente (90 s si nadie lo ha
+// fijado: 0017 lo siembra en 60 y 0019 lo sube a 90).
 func (r *Repositorio) ObtenerAlerta(ctx context.Context) (catclient.UmbralAlertaSinSenal, error) {
 	s, en, err := r.leer(ctx, alerta)
 	return catclient.UmbralAlertaSinSenal{UmbralSegundos: s, ActualizadoEn: &en}, err

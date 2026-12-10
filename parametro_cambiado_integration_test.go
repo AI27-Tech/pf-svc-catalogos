@@ -12,6 +12,7 @@ import (
 	catalogos "github.com/AI27-Tech/pf-svc-catalogos"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/dbtest"
 	"github.com/AI27-Tech/pf-svc-catalogos/internal/parametros"
+	"github.com/AI27-Tech/pf-svc-catalogos/migrations"
 	"github.com/jackc/pgx/v5"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -73,9 +74,9 @@ func TestUmbralAlertaSinSenal(t *testing.T) {
 		return u
 	}
 
-	// Semilla de 60 s, sin evento.
-	if u := leer(); u.UmbralSegundos != 60 || u.ActualizadoEn == nil {
-		t.Fatalf("GET inicial = %+v; quiere 60 con actualizado_en", u)
+	// Valor inicial 90 s (0017 siembra 60, 0019 lo sube), sin evento.
+	if u := leer(); u.UmbralSegundos != 90 || u.ActualizadoEn == nil {
+		t.Fatalf("GET inicial = %+v; quiere 90 con actualizado_en", u)
 	}
 	if n := len(eventosParametro(t, ctx, admin)); n != 0 {
 		t.Fatalf("la semilla no emite evento; hay %d", n)
@@ -87,7 +88,7 @@ func TestUmbralAlertaSinSenal(t *testing.T) {
 			t.Errorf("PUT %s: %d %s; quiere 400", c, status, cuerpo)
 		}
 	}
-	if n := len(eventosParametro(t, ctx, admin)); n != 0 || leer().UmbralSegundos != 60 {
+	if n := len(eventosParametro(t, ctx, admin)); n != 0 || leer().UmbralSegundos != 90 {
 		t.Fatalf("los PUT inválidos no cambian nada ni emiten evento (%d eventos)", n)
 	}
 
@@ -172,7 +173,7 @@ func TestParametrosRepublicacion(t *testing.T) {
 	mux := http.NewServeMux()
 	m.Routes(mux)
 
-	// Solo frescura se fija; alerta queda en su semilla.
+	// Solo frescura se fija; alerta queda en el 90 s que puso 0019 (version 2).
 	pedir(t, mux, http.MethodPut, rutaUmbral, `{"umbral_segundos":420}`)
 	var original time.Time
 	if err := admin.QueryRow(ctx, `SELECT actualizado_en FROM catalogos.umbral_frescura`).Scan(&original); err != nil {
@@ -192,8 +193,11 @@ func TestParametrosRepublicacion(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	evs := eventosParametro(t, ctx, admin)
-	if len(evs) != 2 {
-		t.Fatalf("%d eventos; quiere el orgánico y una republicación", len(evs))
+	if len(evs) != 3 {
+		t.Fatalf("%d eventos; quiere el orgánico y dos republicaciones", len(evs))
+	}
+	if a := evs[2]; a.AgregadoID != "alerta_sin_senal" || a.Msg.ValorSegundos != 90 {
+		t.Errorf("republicación de alerta = %+v; quiere alerta_sin_senal 90", a.Msg)
 	}
 	r := evs[1]
 	if r.AgregadoID != "frescura_posicion" || r.Msg.ValorSegundos != 420 || !r.Msg.CambiadoEn.AsTime().Equal(original) {
@@ -209,15 +213,85 @@ func TestParametrosRepublicacion(t *testing.T) {
 		t.Fatalf("republicar con aviso pendiente: %d %v; quiere 0", n, err)
 	}
 	dbtest.Exec(t, ctx, admin, `UPDATE catalogos.outbox SET publicado = true`)
-	if n, err := repo.Republicar(ctx); err != nil || n != 1 {
-		t.Fatalf("republicar con la outbox drenada: %d %v; quiere 1", n, err)
+	if n, err := repo.Republicar(ctx); err != nil || n != 2 {
+		t.Fatalf("republicar con la outbox drenada: %d %v; quiere 2", n, err)
 	}
-	if e := eventosParametro(t, ctx, admin); len(e) != 3 || !e[2].Msg.CambiadoEn.AsTime().Equal(original) {
+	if e := eventosParametro(t, ctx, admin); len(e) != 5 || !e[3].Msg.CambiadoEn.AsTime().Equal(original) {
 		t.Fatalf("la segunda republicación debe llevar el mismo cambiado_en %v: %+v", original, e)
 	}
 
 	stop()
 	if err := <-hecho; err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+}
+
+// TestMigracion0019UmbralAlerta90s: 0019 sube a 90 s solo la fila que nadie fijó,
+// no pisa un valor fijado (ni un 60 fijado a propósito), es idempotente y el valor
+// nuevo llega a los consumidores como parametro.cambiado con cambiado_en posterior.
+func TestMigracion0019UmbralAlerta90s(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	m := moduloConDeps(t, ctx, catalogos.Deps{BusPublisher: &publicadorRegistro{}})
+	admin, closeAdmin := dbtest.AdminConn(t, ctx)
+	defer closeAdmin()
+	mux := http.NewServeMux()
+	m.Routes(mux)
+	sqlBytes, err := migrations.FS.ReadFile("catalogos/0019_umbral_alerta_sin_senal_90s.sql")
+	if err != nil {
+		t.Fatalf("leer 0019: %v", err)
+	}
+	estado := func() (s, v int, en time.Time) {
+		t.Helper()
+		if err := admin.QueryRow(ctx, `SELECT umbral_segundos, version, actualizado_en FROM catalogos.umbral_alerta_sin_senal`).Scan(&s, &v, &en); err != nil {
+			t.Fatalf("leer fila: %v", err)
+		}
+		return
+	}
+
+	// Base ya migrada (90, version 2): reaplicar no cambia nada.
+	s0, v0, en0 := estado()
+	dbtest.Exec(t, ctx, admin, string(sqlBytes))
+	if s, v, en := estado(); s != s0 || v != v0 || !en.Equal(en0) || s != 90 {
+		t.Fatalf("reaplicar 0019 cambió la fila: (%d,%d,%v) -> (%d,%d,%v)", s0, v0, en0, s, v, en)
+	}
+
+	// Estado previo a 0019: semilla de 0017 sin fijar. Se sube a 90 con evento.
+	dbtest.Exec(t, ctx, admin, `UPDATE catalogos.umbral_alerta_sin_senal SET umbral_segundos = 60, version = 1, actualizado_en = now() - interval '1 day'`)
+	_, _, semilla := estado()
+	dbtest.Exec(t, ctx, admin, string(sqlBytes))
+	s, v, en := estado()
+	if s != 90 || v != 2 || !en.After(semilla) {
+		t.Fatalf("0019 sobre la semilla = (%d,%d,%v); quiere 90, version 2, actualizado_en posterior a %v", s, v, en, semilla)
+	}
+	dbtest.Exec(t, ctx, admin, string(sqlBytes)) // idempotente
+	if s2, v2, en2 := estado(); s2 != s || v2 != v || !en2.Equal(en) {
+		t.Fatalf("segunda aplicación cambió la fila: (%d,%d,%v)", s2, v2, en2)
+	}
+	repo := parametros.NewRepositorio(poolDePrueba(t, ctx))
+	if _, err := repo.Republicar(ctx); err != nil {
+		t.Fatalf("republicar: %v", err)
+	}
+	var e *evParametro
+	for _, x := range eventosParametro(t, ctx, admin) {
+		if x.AgregadoID == "alerta_sin_senal" {
+			e = &x
+		}
+	}
+	if e == nil || e.Msg.ValorSegundos != 90 || !e.Msg.CambiadoEn.AsTime().Equal(en) || !e.Msg.CambiadoEn.AsTime().After(semilla) {
+		t.Fatalf("evento = %+v; quiere alerta_sin_senal 90 con cambiado_en %v > %v", e, en, semilla)
+	}
+
+	// Un valor fijado antes no se pisa: ni 45 ni un 60 puesto a propósito.
+	for _, v := range []string{"45", "60"} {
+		dbtest.Exec(t, ctx, admin, `UPDATE catalogos.umbral_alerta_sin_senal SET umbral_segundos = 60, version = 1`)
+		if status, cuerpo := pedir(t, mux, http.MethodPut, rutaAlerta, `{"umbral_segundos":`+v+`}`); status != http.StatusOK {
+			t.Fatalf("PUT %s: %d %s", v, status, cuerpo)
+		}
+		sAntes, vAntes, enAntes := estado()
+		dbtest.Exec(t, ctx, admin, string(sqlBytes))
+		if s, vv, en := estado(); s != sAntes || vv != vAntes || !en.Equal(enAntes) {
+			t.Errorf("0019 pisó el valor fijado %s: (%d,%d,%v) -> (%d,%d,%v)", v, sAntes, vAntes, enAntes, s, vv, en)
+		}
 	}
 }
