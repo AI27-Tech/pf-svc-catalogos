@@ -1,5 +1,25 @@
 # CHANGELOG
 
+## 2026:12:10 11:10 — Valor inicial del tiempo de alerta de pérdida de señal: de 60 s a 90 s (DEC-170)
+
+**Para quién:** `pf-svc-procesamiento` (consumidor de `parametro.cambiado`) y `pf-svc-core` (su comentario del adaptador dice 60 s). Para quien mantiene el servicio: una migración aditiva.
+
+**Resumen:** la medición de polling a 15 s (`docs/investigacion/motive-medicion-polling-15s.md`) mostró que 60 s produce una falsa alerta de cada tres. El Lead decidió subir el valor inicial a 90 s (DEC-170).
+
+**Comportamiento:**
+- **Migración `0019`** (0017 es inmutable): `UPDATE ... WHERE version = 1 AND umbral_segundos = 60`. Solo cambia el parámetro que nadie fijó; un valor puesto por PUT (45, o incluso 60) no se toca. Idempotente: tras el primer cambio `version = 2`.
+- **Cuenta como un cambio real:** sube `version` y `actualizado_en` (`greatest(now(), anterior + 1 µs)`, como el PUT). Al arrancar, `republicar-parametros:catalogos` publica `parametro.cambiado` con 90 y ese `cambiado_en`, posterior al de cualquier consumidor que rija con 60. La migración no escribe en la outbox; la propaga la republicación.
+- **Efecto:** `GET /api/v1/parametros/alerta-sin-senal` sin fijar devuelve 90. Una base nueva también republica 90 al primer arranque (0017 siembra 60 y 0019 lo sube).
+- **Consumidor:** `procesamiento` (PR #49, `fix/sin-senal-edad-al-sondeo-y-90s`) ya sube su `AlertaSinSenalInicial` a 90 s, así que el arranque sin evento y el valor de catalogos coinciden. Son dos constantes separadas: si una cambia sin la otra, el consumidor sin evento diverge.
+- **Orden de despliegue:** 1) `procesamiento` #49; 2) migrar catalogos (`0019`); 3) reiniciar catalogos. Sin el reinicio, `GET` ya dice 90 pero la republicación no corre y no sale el evento `parametro.cambiado`; un `procesamiento` con 60 divergiría hasta el reinicio.
+
+**Cambios:**
+- `migrations/catalogos/0019_umbral_alerta_sin_senal_90s.sql`.
+- `parametro_cambiado_integration_test.go`: GET inicial 90, republicación con dos parámetros y `TestMigracion0019UmbralAlerta90s` (sube la semilla, no pisa 45 ni un 60 fijado, idempotente, evento con 90 y `cambiado_en` posterior).
+- Comentarios de `catalogos.go` y `internal/parametros/umbral.go`.
+
+**Verificado:** `gofmt -l .` vacío, `go vet ./...`, `arch-test@v0.1.1` OK, `go test -count=1 -p 1 ./...` con Postgres 18 efímero en verde. Mutaciones que hacen fallar la prueba nueva: quitar el `WHERE` (reescribe siempre) y condicionar solo por `umbral_segundos = 60` (pisa un 60 fijado).
+
 ## 2026:12:07 16:16 — Tiempo de alerta de pérdida de señal y evento `parametro.cambiado` (tracer.55, E2-T14, DEC-166)
 
 **Para quién:** `pf-svc-core` (sube el pin y adapta el puerto en proceso con `ObtenerUmbralAlertaSinSenal` y `FijarUmbralAlertaSinSenal`), `pf-svc-bff` (guarda de rol `administrador` y `coordinador`, reenvío) y `pf-svc-procesamiento` (consumidor durable de `parametro.cambiado`). Para quien mantiene el servicio: dos migraciones aditivas, dos rutas, un evento y un worker.
