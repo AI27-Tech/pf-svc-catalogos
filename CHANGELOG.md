@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## 2026:12:21 18:00 — README actualizado al estado de `pf-cat-d`
+
+**Para quién:** quien lee o mantiene catalogos. Solo documentación; sin cambio de código, contrato ni comportamiento.
+
+**Resumen:** el README seguía en `tracer.8` con una tabla de brechas de contrato ya cerradas y decía que el módulo verifica tokens y consume `sesion.revocada`, lo cual no está en el código.
+
+**Cambios:**
+- Estado y sub-módulos al día (clientes, gps, enlaces de Motive, parámetros) sobre el pin `tracer.55`.
+- Tabla de rutas, eventos del outbox (`catalogo.actualizado`, `enlace_motive.cambiado`, `parametro.cambiado`) y workers.
+- Aclara que `catalogos` no autentica, que el standalone no aplica migraciones ni cablea bus, y las variables de `cmd/api`.
+- Sección de verificación con `CATALOGOS_TEST_DB` y el arch-test de la CI.
+- Se retira la tabla C1 a C11 y se corrige el diferido a V2: los dos umbrales globales ya existen; lo diferido son los parámetros por cliente y ruta.
+
+**Archivos modificados:**
+- `README.md`
+- `CHANGELOG.md`
+
 ## 2026:12:10 11:10 — Valor inicial del tiempo de alerta de pérdida de señal: de 60 s a 90 s (DEC-170)
 
 **Para quién:** `pf-svc-procesamiento` (consumidor de `parametro.cambiado`) y `pf-svc-core` (su comentario del adaptador dice 60 s). Para quien mantiene el servicio: una migración aditiva.
